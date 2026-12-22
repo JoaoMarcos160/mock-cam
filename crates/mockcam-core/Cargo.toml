@@ -6,6 +6,11 @@ edition.workspace = true
 [dependencies]
 gst.workspace = true
 gst-app.workspace = true
+gst-video.workspace = true
+ort.workspace = true
+ort-sys.workspace = true
+glow.workspace = true
+khronos-egl.workspace = true
 libc = "0.2"
 serde.workspace = true
 serde_json.workspace = true

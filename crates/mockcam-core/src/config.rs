@@ -70,6 +70,9 @@ pub enum SourceSpec {
         path: String,
         #[serde(default = "yes")]
         looped: bool,
+        /// Vai e volta (frente → trás → frente…). Implica loop.
+        #[serde(default)]
+        pingpong: bool,
     },
     Image { path: String },
     Test {
@@ -90,8 +93,9 @@ impl SourceSpec {
     pub fn label(&self) -> String {
         match self {
             SourceSpec::Camera { device, .. } => format!("Câmera {device}"),
-            SourceSpec::File { path, looped } => {
-                format!("Vídeo {}{}", short(path), if *looped { " (loop)" } else { "" })
+            SourceSpec::File { path, looped, pingpong } => {
+                let mode = if *pingpong { " (ping-pong)" } else if *looped { " (loop)" } else { "" };
+                format!("Vídeo {}{mode}", short(path))
             }
             SourceSpec::Image { path } => format!("Imagem {}", short(path)),
             SourceSpec::Test { pattern } => format!("Teste ({pattern})"),
@@ -218,6 +222,10 @@ pub struct Effects {
     /// (Meet/Zoom/Teams), mas invertido para os outros participantes.
     pub text_mirrored: bool,
     pub gl_filter: GlFilter,
+    /// Embaça o fundo, mantendo a pessoa nítida (segmentação).
+    pub bg_blur: bool,
+    /// 0..1
+    pub bg_blur_strength: f64,
 }
 
 impl Default for Effects {
@@ -234,6 +242,8 @@ impl Default for Effects {
             text_pos: TextPos::BottomCenter,
             text_mirrored: false,
             gl_filter: GlFilter::None,
+            bg_blur: false,
+            bg_blur_strength: 0.6,
         }
     }
 }
@@ -302,8 +312,10 @@ mod tests {
     #[test]
     fn config_roundtrip() {
         let mut c = Config::default();
-        c.source = SourceSpec::File { path: "/tmp/a b.mp4".into(), looped: true };
+        c.source = SourceSpec::File { path: "/tmp/a b.mp4".into(), looped: true, pingpong: true };
         c.effects.gl_filter = GlFilter::Sepia;
+        c.effects.bg_blur = true;
+        c.effects.bg_blur_strength = 0.25;
         let s = toml::to_string_pretty(&c).unwrap();
         let back: Config = toml::from_str(&s).unwrap();
         assert_eq!(back.source, c.source);

@@ -93,12 +93,14 @@ pub fn apply(backend: Backend) {
 }
 
 /// Encoder H.264 para gravar o loop, preferindo o backend ativo.
+/// GOP curto (30 frames) em todos: o ping-pong decodifica de trás para frente,
+/// GOP a GOP, e um GOP longo custaria memória e engasgos na virada.
 pub fn h264_encoder(backend: Backend) -> String {
     let has = |n: &str| gst::ElementFactory::find(n).is_some();
     match backend {
-        Backend::Vaapi if has("vaapih264enc") => "vaapih264enc bitrate=8000".into(),
-        Backend::Vaapi if has("vah264enc") => "vah264enc bitrate=8000".into(),
-        Backend::Nvidia if has("nvh264enc") => "nvh264enc bitrate=8000".into(),
+        Backend::Vaapi if has("vaapih264enc") => "vaapih264enc bitrate=8000 keyframe-period=30".into(),
+        Backend::Vaapi if has("vah264enc") => "vah264enc bitrate=8000 key-int-max=30".into(),
+        Backend::Nvidia if has("nvh264enc") => "nvh264enc bitrate=8000 gop-size=30".into(),
         _ => "x264enc tune=zerolatency speed-preset=ultrafast bitrate=8000 key-int-max=30".into(),
     }
 }

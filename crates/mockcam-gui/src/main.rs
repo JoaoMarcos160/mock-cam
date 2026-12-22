@@ -53,9 +53,11 @@ struct App {
     cam_fixed_fps: bool,
     file: String,
     file_loop: bool,
+    file_pingpong: bool,
     image: String,
     pattern: String,
     rec_secs: u32,
+    rec_pingpong: bool,
 
     fx: Effects,
     out: OutputCfg,
@@ -82,9 +84,11 @@ impl App {
             cam_fixed_fps: true,
             file: String::new(),
             file_loop: true,
+            file_pingpong: false,
             image: String::new(),
             pattern: "smpte".into(),
             rec_secs: 10,
+            rec_pingpong: false,
             fx: Effects::default(),
             out: OutputCfg::default(),
             synced: false,
@@ -110,10 +114,12 @@ impl App {
                 self.cam = device.clone();
                 self.cam_fixed_fps = *fixed_fps;
             }
-            Some(SourceSpec::File { path, looped }) => {
+            Some(SourceSpec::File { path, looped, pingpong }) => {
                 self.kind = Kind::File;
                 self.file = path.clone();
-                self.file_loop = *looped;
+                self.file_loop = *looped || *pingpong;
+                self.file_pingpong = *pingpong;
+                self.rec_pingpong = *pingpong;
             }
             Some(SourceSpec::Image { path }) => {
                 self.kind = Kind::Image;
@@ -151,7 +157,11 @@ impl App {
     fn source_spec(&self) -> Option<SourceSpec> {
         Some(match self.kind {
             Kind::Camera if !self.cam.is_empty() => SourceSpec::Camera { device: self.cam.clone(), fixed_fps: self.cam_fixed_fps },
-            Kind::File if !self.file.is_empty() => SourceSpec::File { path: self.file.clone(), looped: self.file_loop },
+            Kind::File if !self.file.is_empty() => SourceSpec::File {
+                path: self.file.clone(),
+                looped: self.file_loop,
+                pingpong: self.file_loop && self.file_pingpong,
+            },
             Kind::Image if !self.image.is_empty() => SourceSpec::Image { path: self.image.clone() },
             Kind::Test => SourceSpec::Test { pattern: self.pattern.clone() },
             Kind::Black => SourceSpec::Black,
@@ -214,7 +224,11 @@ impl App {
                         self.pick(PickTarget::Video);
                     }
                 });
-                ui.checkbox(&mut self.file_loop, "Loop contínuo");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.file_loop, "Loop contínuo");
+                    ui.add_enabled(self.file_loop, egui::Checkbox::new(&mut self.file_pingpong, "⇄ Ping-pong"))
+                        .on_hover_text("Toca até o fim e volta de trás para frente, sem corte na emenda.");
+                });
             }
             Kind::Image => {
                 ui.horizontal(|ui| {
@@ -248,9 +262,11 @@ impl App {
             ui.add(egui::Slider::new(&mut self.rec_secs, 2..=60).suffix(" s"));
             let busy = st.recording.is_some();
             if ui.add_enabled(!busy, egui::Button::new("⏺ Gravar e loopar")).clicked() {
-                self.client.send(Request::Record { secs: self.rec_secs, then_loop: true });
+                self.client.send(Request::Record { secs: self.rec_secs, then_loop: true, pingpong: self.rec_pingpong });
             }
         });
+        ui.checkbox(&mut self.rec_pingpong, "⇄ Ping-pong (vai e volta)")
+            .on_hover_text("Em vez de pular do fim para o início, o clipe volta de trás para frente: a emenda fica invisível.");
         if let Some(p) = st.recording {
             ui.add(egui::ProgressBar::new(p as f32).text(format!("gravando… {:.0}%", p * 100.0)));
         }
@@ -258,7 +274,7 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label("Último clipe:");
                 if ui.small_button("▶ tocar de novo").clicked() {
-                    self.client.send(Request::SetSource { source: SourceSpec::File { path: clip.clone(), looped: true } });
+                    self.client.send(Request::SetSource { source: SourceSpec::File { path: clip.clone(), looped: true, pingpong: self.rec_pingpong } });
                 }
             });
         }
@@ -337,6 +353,9 @@ impl App {
         ui.add(egui::Slider::new(&mut self.fx.saturation, 0.0..=2.0).text("saturação"));
         ui.add(egui::Slider::new(&mut self.fx.hue, -1.0..=1.0).text("matiz"));
         ui.add(egui::Slider::new(&mut self.fx.zoom, 1.0..=4.0).text("zoom").suffix("x"));
+        ui.checkbox(&mut self.fx.bg_blur, "Embaçar fundo")
+            .on_hover_text("Mantém você nítido e embaça o resto. Para embaçar a imagem toda, use o filtro GL \"Blur\".");
+        ui.add_enabled(self.fx.bg_blur, egui::Slider::new(&mut self.fx.bg_blur_strength, 0.0..=1.0).text("força"));
         ui.horizontal(|ui| {
             ui.add(egui::TextEdit::singleline(&mut self.fx.text).hint_text("texto sobreposto").desired_width(170.0));
             egui::ComboBox::from_id_salt("tpos").selected_text(format!("{:?}", self.fx.text_pos)).show_ui(ui, |ui| {

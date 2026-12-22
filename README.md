@@ -8,6 +8,8 @@ Câmera virtual para Linux. Aparece como uma webcam comum (“MockCam”, `/dev/
 - uma imagem;
 - padrões de teste.
 
+**Fundo embaçado** (painel: "Embaçar fundo"; CLI: `mockcam blur on 60`): um modelo pequeno (MediaPipe Selfie Segmentation, Apache-2.0, embutido no binário) recorta a pessoa na CPU e o resto é embaçado. A máscara é refinada seguindo o contorno da imagem, para a borda sair suave. Enquanto o modelo carrega, ou se ele falhar, o quadro inteiro fica embaçado. Clipes gravados são salvos sem o efeito, que é reaplicado ao tocar. Com a GPU ligada (e saída YUY2), o borrão e a mistura rodam na GPU integrada por OpenGL, e o modelo só roda em todo frame quando há movimento: em 1080p30 custa de ~25% (cena parada) a ~60% (em movimento) de um núcleo a mais. Com a GPU desligada, em outros formatos ou se o OpenGL falhar, tudo é feito na CPU: mais de um núcleo em 1080p30, que fica no limite. Para não acordar a NVIDIA, o daemon restringe o EGL ao Mesa quando há GPU integrada (exceto no modo `nvidia`). O primeiro build baixa o ONNX Runtime (MIT).
+
 Aplica efeitos, usa GPU quando disponível e pode ser controlada pelo painel ou pela CLI.
 
 ## Arquitetura

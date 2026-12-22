@@ -4,7 +4,7 @@
 //! propriedades. O pipeline só é reconstruído quando muda CPU↔GL, e a saída
 //! segue repetindo o último frame durante a troca.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use gst::prelude::*;
 use std::str::FromStr;
 use std::sync::atomic::AtomicBool;
@@ -12,6 +12,7 @@ use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
+use crate::bgblur::BgBlur;
 use crate::engine::Event;
 use crate::gpu::{Backend, GpuInfo};
 use crate::slot::FrameRouter;
@@ -22,6 +23,7 @@ pub struct EffectsChain {
     pipeline: gst::Pipeline,
     pub src: gst_app::AppSrc,
     pub gl: bool,
+    blur: Arc<BgBlur>,
     stop: Arc<AtomicBool>,
     watch: Option<JoinHandle<()>>,
 }
@@ -50,7 +52,7 @@ fn even(v: f64) -> i32 {
 }
 
 impl EffectsChain {
-    pub fn build(out: &OutputCfg, fx: &Effects, use_gl: bool, router: Arc<FrameRouter>, events: Sender<Event>) -> Result<Self> {
+    pub fn build(out: &OutputCfg, fx: &Effects, use_gl: bool, router: Arc<FrameRouter>, events: Sender<Event>, blur: Arc<BgBlur>) -> Result<Self> {
         let caps = out.caps_str();
         let color = if use_gl {
             // Bloco GL contínuo: um upload, um download.
@@ -60,7 +62,7 @@ impl EffectsChain {
         };
         let desc = format!(
             "appsrc name=src format=time ! videocrop name=crop ! videoflip name=flip ! \
-             videoscale add-borders=true ! {caps} ! {color} \
+             videoscale add-borders=true ! {caps} ! identity name=bgblur ! {color} \
              videoflip name=tflip_a ! textoverlay name=txt shaded-background=true font-desc=\"Sans 28\" ! \
              videoflip name=tflip_b ! \
              appsink name=sink sync=false max-buffers=1 drop=true enable-last-sample=false"
@@ -82,7 +84,20 @@ impl EffectsChain {
             util::on_buffer(&sink, move |buf| router.out.put(buf));
         }
 
-        let chain = EffectsChain { pipeline: p, src, gl: use_gl, stop: Arc::new(AtomicBool::new(false)), watch: None };
+        // Fundo embaçado: já com zoom/espelho aplicados e antes da cor e do texto.
+        let info = gst_video::VideoInfo::from_caps(gst::Caps::from_str(&format!("{caps},framerate=0/1"))?.as_ref())?;
+        let pad = util::by_name::<gst::Element>(&p, "bgblur")?.static_pad("src").context("identity sem pad")?;
+        {
+            let blur = blur.clone();
+            pad.add_probe(gst::PadProbeType::BUFFER, move |_, probe| {
+                if let Some(buf) = probe.buffer_mut() {
+                    blur.process(buf, &info);
+                }
+                gst::PadProbeReturn::Ok
+            });
+        }
+
+        let chain = EffectsChain { pipeline: p, src, blur, gl: use_gl, stop: Arc::new(AtomicBool::new(false)), watch: None };
         chain.apply(out, fx);
         chain.pipeline.set_state(gst::State::Playing)?;
 
@@ -96,6 +111,7 @@ impl EffectsChain {
 
     /// Aplica parâmetros ao vivo (sem reconstruir).
     pub fn apply(&self, out: &OutputCfg, fx: &Effects) {
+        self.blur.set(fx.bg_blur, fx.bg_blur_strength);
         let p = &self.pipeline;
         if let Some(crop) = p.by_name("crop") {
             let z = fx.zoom.clamp(1.0, 4.0);

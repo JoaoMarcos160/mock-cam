@@ -2,7 +2,7 @@
 
 use anyhow::{bail, Context, Result};
 use mockcam_core::ipc::{self, Request, Response};
-use mockcam_core::{Config, Engine};
+use mockcam_core::{Config, Engine, GpuMode};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -35,6 +35,9 @@ fn main() -> Result<()> {
         std::fs::remove_file(&path).ok();
     }
 
+    if cfg.gpu != GpuMode::Nvidia {
+        mockcam_core::prefer_integrated_egl();
+    }
     gst::init()?;
     let engine = Engine::new(cfg)?;
     engine.start()?;

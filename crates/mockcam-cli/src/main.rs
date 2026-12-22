@@ -11,11 +11,14 @@ uso: mockcam <comando>
   cameras                      lista câmeras reais
   camera [/dev/videoN] [--dynamic-fps]
                                fonte = câmera ao vivo (padrão: fps fixo mesmo no escuro)
-  file <arquivo> [--once]      fonte = vídeo (loop por padrão)
+  file <arquivo> [--once|--pingpong]
+                               fonte = vídeo (loop por padrão; --pingpong: vai e volta)
   image <arquivo>              fonte = imagem estática
   test [padrão]                fonte = padrão de teste (smpte, ball, snow...)
   black                        fonte = preto
-  record <seg> [--loop]        grava N s da fonte atual (--loop: passa a tocar em loop)
+  record <seg> [--loop] [--pingpong]
+                               grava N s da fonte atual (--loop: passa a tocar em loop;
+                               --pingpong: em ping-pong)
   pause | resume               pausa/retoma o vídeo
   seek <seg>                   posiciona o vídeo
   speed <taxa>                 velocidade 0.25..4
@@ -25,6 +28,7 @@ uso: mockcam <comando>
   rotate 0|90|180|270          rotacionar
   text \"<texto>\"              overlay de texto (vazio remove)
   text-mirror on|off           texto invertido (legível no seu preview espelhado)
+  blur on|off [0-100]          embaça o fundo (força opcional)
   output <W> <H> <FPS> [yuy2|i420|nv12]
   shutdown                     encerra o daemon";
 
@@ -70,8 +74,9 @@ fn run() -> Result<()> {
         }
         "file" => {
             let path = std::fs::canonicalize(arg(1)?)?.to_string_lossy().to_string();
-            let looped = !args.iter().any(|a| a == "--once");
-            Request::SetSource { source: SourceSpec::File { path, looped } }
+            let pingpong = args.iter().any(|a| a == "--pingpong");
+            let looped = pingpong || !args.iter().any(|a| a == "--once");
+            Request::SetSource { source: SourceSpec::File { path, looped, pingpong } }
         }
         "image" => {
             let path = std::fs::canonicalize(arg(1)?)?.to_string_lossy().to_string();
@@ -79,7 +84,10 @@ fn run() -> Result<()> {
         }
         "test" => Request::SetSource { source: SourceSpec::Test { pattern: args.get(1).cloned().unwrap_or("smpte".into()) } },
         "black" => Request::SetSource { source: SourceSpec::Black },
-        "record" => Request::Record { secs: arg(1)?.parse()?, then_loop: args.iter().any(|a| a == "--loop") },
+        "record" => {
+            let pingpong = args.iter().any(|a| a == "--pingpong");
+            Request::Record { secs: arg(1)?.parse()?, then_loop: pingpong || args.iter().any(|a| a == "--loop"), pingpong }
+        }
         "pause" => Request::Pause,
         "resume" => Request::Resume,
         "seek" => Request::Seek { secs: arg(1)?.parse()? },
@@ -94,11 +102,18 @@ fn run() -> Result<()> {
                 o => bail!("modo de GPU inválido: {o}"),
             },
         },
-        "mirror" | "rotate" | "text" | "text-mirror" => {
+        "mirror" | "rotate" | "text" | "text-mirror" | "blur" => {
             let mut fx = status()?.effects;
             match cmd {
                 "mirror" => fx.mirror = on_off(args.get(1))?,
                 "text-mirror" => fx.text_mirrored = on_off(args.get(1))?,
+                "blur" => {
+                    fx.bg_blur = on_off(args.get(1))?;
+                    if let Some(v) = args.get(2) {
+                        let v: u8 = v.parse().ok().filter(|v| *v <= 100).context("força deve ser de 0 a 100")?;
+                        fx.bg_blur_strength = f64::from(v) / 100.0;
+                    }
+                }
                 "rotate" => {
                     fx.rotation = match arg(1)?.as_str() {
                         "0" => Rotation::R0,

@@ -3,7 +3,7 @@
 
 use anyhow::{bail, Context, Result};
 use gst::prelude::*;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -44,8 +44,15 @@ pub struct Source {
     pipeline: gst::Pipeline,
     stop: Arc<AtomicBool>,
     watch: Option<JoinHandle<()>>,
+    /// Módulo da velocidade (sempre > 0); o sentido fica em `reverse`.
     rate: Arc<Mutex<f64>>,
     looped: bool,
+    pingpong: bool,
+    /// Ping-pong: true enquanto toca de trás para frente.
+    reverse: Arc<AtomicBool>,
+    /// Incrementado a cada virada ré→ida pendente e a cada seek do usuário; a
+    /// virada só acontece se ninguém mexeu no meio-tempo.
+    turn: Arc<AtomicU64>,
     pub paused: bool,
     /// (device, valor original) de exposure_dynamic_framerate a restaurar ao parar.
     restore: Option<(String, i32)>,
@@ -131,10 +138,12 @@ impl Source {
                 }
                 Err(last.unwrap()).context(format!("não foi possível abrir a câmera {device}"))
             }
-            SourceSpec::File { path, .. } => {
+            SourceSpec::File { path, pingpong, .. } => {
                 anyhow::ensure!(std::path::Path::new(path).is_file(), "arquivo não encontrado: {path}");
+                // Ping-pong decodifica de trás para frente; o vaapih264dec pula frames na
+                // virada de cada GOP nesse sentido, então o decode fica na CPU.
                 let desc = format!(
-                    "filesrc name=fsrc ! decodebin name=dec queue name=q max-size-buffers=3 ! {}",
+                    "filesrc name=fsrc ! decodebin name=dec force-sw-decoders={pingpong} queue name=q max-size-buffers=3 ! {}",
                     tail(out, true, None)
                 );
                 Self::start(spec, &desc, router, events, gen, |p| {
@@ -195,7 +204,8 @@ impl Source {
             });
         }
 
-        let looped = matches!(spec, SourceSpec::File { looped: true, .. });
+        let pingpong = matches!(spec, SourceSpec::File { pingpong: true, .. });
+        let looped = pingpong || matches!(spec, SourceSpec::File { looped: true, .. });
         let fail = |p: &gst::Pipeline, e: anyhow::Error| -> anyhow::Error {
             let _ = p.set_state(gst::State::Null);
             e
@@ -228,22 +238,99 @@ impl Source {
 
         let stop = Arc::new(AtomicBool::new(false));
         let rate = Arc::new(Mutex::new(1.0f64));
+        let reverse = Arc::new(AtomicBool::new(false));
+        let turn = Arc::new(AtomicU64::new(0));
         let watch = {
             let pw = p.downgrade();
             let rate = rate.clone();
+            let reverse = reverse.clone();
+            let turn = turn.clone();
+            let stop_w = stop.clone();
             util::spawn_bus_watch(&p, stop.clone(), move |msg| match msg.view() {
                 gst::MessageView::SegmentDone(_) => {
-                    // Loop sem emenda: novo seek de segmento SEM flush.
-                    if let Some(p) = pw.upgrade() {
-                        let r = *rate.lock().unwrap();
-                        let _ = p.seek(
-                            r,
-                            gst::SeekFlags::SEGMENT,
-                            gst::SeekType::Set,
-                            gst::ClockTime::ZERO,
-                            gst::SeekType::None,
-                            gst::ClockTime::NONE,
-                        );
+                    // Loop sem emenda: novo seek de segmento SEM flush. Com flush, o que
+                    // ainda está na fila é descartado e a virada do ping-pong pula frames.
+                    let Some(p) = pw.upgrade() else { return };
+                    let r = *rate.lock().unwrap();
+                    let back = pingpong && !reverse.load(Ordering::SeqCst);
+                    let stop = if back { p.query_duration::<gst::ClockTime>() } else { None };
+                    match stop {
+                        // Ida → volta: taxa negativa toca de `stop` até `start`.
+                        Some(dur) => {
+                            reverse.store(true, Ordering::SeqCst);
+                            let _ = p.seek(
+                                -r,
+                                gst::SeekFlags::SEGMENT,
+                                gst::SeekType::Set,
+                                gst::ClockTime::ZERO,
+                                gst::SeekType::Set,
+                                dur,
+                            );
+                        }
+                        // Volta → ida. O seek sem flush aqui faria a ida começar um GOP
+                        // adiantada no running-time (o demuxer termina a ré antes da tela) e
+                        // o primeiro segundo sairia em rajada (~2x). Espera a ré terminar de
+                        // ser exibida e reinicia com flush — a fila já está vazia, nada se perde.
+                        None if pingpong => {
+                            let my = turn.fetch_add(1, Ordering::SeqCst) + 1;
+                            let (pw, rate, reverse, turn, stop) = (pw.clone(), rate.clone(), reverse.clone(), turn.clone(), stop_w.clone());
+                            std::thread::spawn(move || {
+                                let (mut last, mut still) = (None, 0);
+                                // Prazo de segurança: o que falta exibir (posição / velocidade) + folga.
+                                // Pausado não conta: o prazo e o "parado" só andam tocando.
+                                let mut budget = {
+                                    let Some(p) = pw.upgrade() else { return };
+                                    let left = p.query_position::<gst::ClockTime>().map_or(0.0, |t| t.nseconds() as f64 / 1e9);
+                                    let r = rate.lock().unwrap().max(0.1);
+                                    Duration::from_secs_f64(left / r + 2.0)
+                                };
+                                let tick = Duration::from_millis(15);
+                                loop {
+                                    std::thread::sleep(tick);
+                                    if stop.load(Ordering::Relaxed) || turn.load(Ordering::SeqCst) != my {
+                                        return; // fonte parou ou o usuário fez seek
+                                    }
+                                    let Some(p) = pw.upgrade() else { return };
+                                    if p.current_state() != gst::State::Playing {
+                                        continue;
+                                    }
+                                    let pos = p.query_position::<gst::ClockTime>();
+                                    still = if pos == last { still + 1 } else { 0 };
+                                    last = pos;
+                                    budget = budget.saturating_sub(tick);
+                                    let at_start = pos.is_some_and(|t| t <= gst::ClockTime::from_mseconds(40));
+                                    if at_start || still >= 20 || budget.is_zero() {
+                                        break;
+                                    }
+                                }
+                                let Some(p) = pw.upgrade() else { return };
+                                if turn.load(Ordering::SeqCst) != my {
+                                    return;
+                                }
+                                reverse.store(false, Ordering::SeqCst);
+                                let r = *rate.lock().unwrap();
+                                let _ = p.seek(
+                                    r,
+                                    gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE | gst::SeekFlags::SEGMENT,
+                                    gst::SeekType::Set,
+                                    gst::ClockTime::ZERO,
+                                    gst::SeekType::None,
+                                    gst::ClockTime::NONE,
+                                );
+                            });
+                        }
+                        // Loop simples (ou duração desconhecida).
+                        None => {
+                            reverse.store(false, Ordering::SeqCst);
+                            let _ = p.seek(
+                                r,
+                                gst::SeekFlags::SEGMENT,
+                                gst::SeekType::Set,
+                                gst::ClockTime::ZERO,
+                                gst::SeekType::None,
+                                gst::ClockTime::NONE,
+                            );
+                        }
                     }
                 }
                 gst::MessageView::Eos(_) => {
@@ -256,7 +343,7 @@ impl Source {
             })
         };
 
-        Ok(Source { spec: spec.clone(), pipeline: p, stop, watch, rate, looped, paused: false, restore: None })
+        Ok(Source { spec: spec.clone(), pipeline: p, stop, watch, rate, looped, pingpong, reverse, turn, paused: false, restore: None })
     }
 
     pub fn uses_device(&self, dev: &str) -> bool {
@@ -293,13 +380,22 @@ impl Source {
         Ok(())
     }
 
+    /// Seek com flush mantendo o sentido atual do ping-pong.
     fn seek_to(&self, rate: f64, pos: gst::ClockTime) -> Result<()> {
+        self.turn.fetch_add(1, Ordering::SeqCst); // cancela uma virada ré→ida pendente
         let mut flags = gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE;
         if self.looped {
             flags |= gst::SeekFlags::SEGMENT;
         }
-        self.pipeline
-            .seek(rate, flags, gst::SeekType::Set, pos, gst::SeekType::None, gst::ClockTime::NONE)?;
+        if self.pingpong && self.reverse.load(Ordering::SeqCst) {
+            // De trás para frente: toca de `pos` até 0.
+            self.pipeline.seek(-rate, flags, gst::SeekType::Set, gst::ClockTime::ZERO, gst::SeekType::Set, pos)?;
+            // Em ré, o qtdemux rejeita um novo seek com flush antes do anterior assentar
+            // ("Failed to seek" + dados sem evento de segmento). Espera o preroll.
+            let _ = self.pipeline.state(gst::ClockTime::from_seconds(1));
+        } else {
+            self.pipeline.seek(rate, flags, gst::SeekType::Set, pos, gst::SeekType::None, gst::ClockTime::NONE)?;
+        }
         Ok(())
     }
 

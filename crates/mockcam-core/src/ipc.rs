@@ -25,7 +25,13 @@ pub enum Request {
     Resume,
     Seek { secs: f64 },
     Speed { rate: f64 },
-    Record { secs: u32, then_loop: bool },
+    Record {
+        secs: u32,
+        then_loop: bool,
+        /// Com `then_loop`: toca o clipe em ping-pong em vez de loop simples.
+        #[serde(default)]
+        pingpong: bool,
+    },
     Shutdown,
 }
 
@@ -100,11 +106,13 @@ mod tests {
 
     #[test]
     fn request_json_shape() {
-        let r = Request::SetSource { source: SourceSpec::File { path: "/a.mp4".into(), looped: true } };
+        let r = Request::SetSource { source: SourceSpec::File { path: "/a.mp4".into(), looped: true, pingpong: false } };
         let s = serde_json::to_string(&r).unwrap();
-        assert_eq!(s, r#"{"cmd":"set_source","source":{"kind":"file","path":"/a.mp4","looped":true}}"#);
+        assert_eq!(s, r#"{"cmd":"set_source","source":{"kind":"file","path":"/a.mp4","looped":true,"pingpong":false}}"#);
         let back: Request = serde_json::from_str(r#"{"cmd":"set_source","source":{"kind":"file","path":"/a.mp4"}}"#).unwrap();
-        assert!(matches!(back, Request::SetSource { source: SourceSpec::File { looped: true, .. } }));
+        assert!(matches!(back, Request::SetSource { source: SourceSpec::File { looped: true, pingpong: false, .. } }));
+        let rec: Request = serde_json::from_str(r#"{"cmd":"record","secs":5,"then_loop":true}"#).unwrap();
+        assert!(matches!(rec, Request::Record { pingpong: false, .. }));
         let st: Request = serde_json::from_str(r#"{"cmd":"status"}"#).unwrap();
         assert!(matches!(st, Request::Status));
     }

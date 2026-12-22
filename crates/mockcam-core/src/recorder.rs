@@ -36,6 +36,7 @@ fn prune(dir: &PathBuf, keep: usize) {
 pub fn spawn(
     secs: u32,
     then_loop: bool,
+    pingpong: bool,
     out: OutputCfg,
     backend: Backend,
     router: Arc<FrameRouter>,
@@ -97,8 +98,8 @@ pub fn spawn(
         let _ = p.set_state(gst::State::Null);
         *progress.lock().unwrap() = None;
         let _ = match result {
-            Ok(()) => events.send(Event::RecordDone { path: path.to_string_lossy().to_string(), then_loop }),
-            Err(e) => events.send(Event::RecordFailed { msg: format!("{e:#}"), secs, then_loop, gpu_enc }),
+            Ok(()) => events.send(Event::RecordDone { path: path.to_string_lossy().to_string(), then_loop, pingpong }),
+            Err(e) => events.send(Event::RecordFailed { msg: format!("{e:#}"), secs, then_loop, pingpong, gpu_enc }),
         };
     })?;
     Ok(())

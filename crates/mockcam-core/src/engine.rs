@@ -4,7 +4,9 @@ use anyhow::{anyhow, Result};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
+use crate::bgblur::BgBlur;
 use crate::effects::{self, EffectsChain};
 use crate::gpu::{self, Backend, GpuInfo};
 use crate::ipc::{Request, Response, Status};
@@ -17,9 +19,9 @@ pub enum Event {
     SourceError { gen: u64, msg: String },
     SourceEos { gen: u64 },
     EffectsError { gl: bool, msg: String },
-    RecordDone { path: String, then_loop: bool },
+    RecordDone { path: String, then_loop: bool, pingpong: bool },
     /// `gpu_enc`: falhou com encoder de GPU (refaz pela CPU).
-    RecordFailed { msg: String, secs: u32, then_loop: bool, gpu_enc: bool },
+    RecordFailed { msg: String, secs: u32, then_loop: bool, pingpong: bool, gpu_enc: bool },
 }
 
 #[derive(Clone)]
@@ -34,6 +36,9 @@ struct Inner {
     stats: Arc<OutStats>,
     output: Mutex<Option<Output>>,
     effects: Mutex<Option<EffectsChain>>,
+    /// Vive aqui para não recarregar o modelo quando os efeitos são reconstruídos.
+    blur: Arc<BgBlur>,
+    fx_retry: Mutex<Option<Instant>>,
     source: Mutex<Option<Source>>,
     /// Serializa trocas de fonte/saída (comandos concorrentes do painel e da CLI).
     switch: Mutex<()>,
@@ -61,6 +66,8 @@ impl Engine {
             stats: Arc::new(OutStats::default()),
             output: Mutex::new(None),
             effects: Mutex::new(None),
+            blur: Arc::default(),
+            fx_retry: Mutex::new(None),
             source: Mutex::new(None),
             switch: Mutex::new(()),
             gen: AtomicU64::new(0),
@@ -112,12 +119,13 @@ impl Engine {
 
     fn rebuild_effects(&self) -> Result<()> {
         let cfg = self.cfg();
+        self.0.blur.set_gpu(self.backend() != Backend::Cpu);
         let use_gl = effects::wants_gl(&cfg.effects, self.backend(), &self.0.gpu_info);
-        let chain = match EffectsChain::build(&cfg.output, &cfg.effects, use_gl, self.0.router.clone(), self.0.events.clone()) {
+        let chain = match EffectsChain::build(&cfg.output, &cfg.effects, use_gl, self.0.router.clone(), self.0.events.clone(), self.0.blur.clone()) {
             Ok(c) => c,
             Err(e) if use_gl => {
                 *self.0.gpu_note.lock().unwrap() = Some(format!("filtro GL indisponível ({e:#}); efeitos na CPU"));
-                EffectsChain::build(&cfg.output, &cfg.effects, false, self.0.router.clone(), self.0.events.clone())?
+                EffectsChain::build(&cfg.output, &cfg.effects, false, self.0.router.clone(), self.0.events.clone(), self.0.blur.clone())?
             }
             Err(e) => return Err(e),
         };
@@ -203,6 +211,7 @@ impl Engine {
         tracing::warn!("falha com GPU, voltando para CPU: {reason}");
         gpu::apply(Backend::Cpu);
         *self.0.backend.lock().unwrap() = Backend::Cpu;
+        self.0.blur.set_gpu(false);
         *self.0.gpu_note.lock().unwrap() = Some(format!("GPU falhou, usando CPU: {reason}"));
         let gl = self.0.effects.lock().unwrap().as_ref().is_some_and(|c| c.gl);
         if gl {
@@ -260,16 +269,17 @@ impl Engine {
 
     // ---------- gravação ----------
 
-    pub fn record(&self, secs: u32, then_loop: bool) -> Result<()> {
+    pub fn record(&self, secs: u32, then_loop: bool, pingpong: bool) -> Result<()> {
         anyhow::ensure!((1..=120).contains(&secs), "duração deve estar entre 1 e 120 s");
         anyhow::ensure!(self.0.recording.lock().unwrap().is_none(), "já existe uma gravação em andamento");
-        self.record_with(secs, then_loop, self.backend())
+        self.record_with(secs, then_loop, pingpong, self.backend())
     }
 
-    fn record_with(&self, secs: u32, then_loop: bool, backend: Backend) -> Result<()> {
+    fn record_with(&self, secs: u32, then_loop: bool, pingpong: bool, backend: Backend) -> Result<()> {
         recorder::spawn(
             secs,
             then_loop,
+            pingpong,
             self.cfg().output,
             backend,
             self.0.router.clone(),
@@ -317,21 +327,33 @@ impl Engine {
                     let _ = self.set_effects(fx);
                 } else {
                     self.set_error(Some(format!("efeitos: {msg}")));
-                    // Sem efeitos é melhor que sem vídeo.
-                    self.0.router.set_fx(None);
+                    if !self.cfg().effects.bg_blur {
+                        // Sem efeitos é melhor que sem vídeo.
+                        self.0.router.set_fx(None);
+                    } else {
+                        // Mandar o frame cru exporia o fundo: recria a cadeia. O intervalo
+                        // evita um ciclo se ela continuar falhando (a saída repete o último frame).
+                        let mut last = self.0.fx_retry.lock().unwrap();
+                        if last.map_or(true, |t| t.elapsed().as_secs() >= 5) {
+                            *last = Some(Instant::now());
+                            if let Err(e) = self.rebuild_effects() {
+                                self.set_error(Some(format!("efeitos: {e:#}")));
+                            }
+                        }
+                    }
                 }
             }
-            Event::RecordDone { path, then_loop } => {
+            Event::RecordDone { path, then_loop, pingpong } => {
                 *self.0.last_clip.lock().unwrap() = Some(path.clone());
                 if then_loop {
-                    let _ = self.set_source(SourceSpec::File { path, looped: true });
+                    let _ = self.set_source(SourceSpec::File { path, looped: true, pingpong });
                 }
             }
-            Event::RecordFailed { msg, secs, then_loop, gpu_enc } => {
+            Event::RecordFailed { msg, secs, then_loop, pingpong, gpu_enc } => {
                 if gpu_enc {
                     tracing::warn!("gravação com encoder de GPU falhou ({msg}); refazendo pela CPU");
                     *self.0.gpu_note.lock().unwrap() = Some(format!("encoder de GPU falhou, gravando pela CPU: {msg}"));
-                    if let Err(e) = self.record_with(secs, then_loop, Backend::Cpu) {
+                    if let Err(e) = self.record_with(secs, then_loop, pingpong, Backend::Cpu) {
                         self.set_error(Some(format!("gravação falhou: {e:#}")));
                     }
                 } else {
@@ -366,7 +388,7 @@ impl Engine {
             backend: self.backend(),
             gpu: self.0.gpu_info,
             gl_active: self.0.effects.lock().unwrap().as_ref().is_some_and(|c| c.gl),
-            gpu_note: self.0.gpu_note.lock().unwrap().clone(),
+            gpu_note: self.0.gpu_note.lock().unwrap().clone().or_else(|| self.0.blur.gpu_error()),
             effects: cfg.effects,
             device_ok: self.0.stats.device_ok.load(Ordering::Relaxed),
             output_error: self.0.stats.error.lock().unwrap().clone(),
@@ -374,7 +396,7 @@ impl Engine {
             in_fps: self.0.stats.in_fps(),
             recording: *self.0.recording.lock().unwrap(),
             last_clip: self.0.last_clip.lock().unwrap().clone(),
-            last_error: self.0.last_error.lock().unwrap().clone(),
+            last_error: self.0.blur.error().or_else(|| self.0.last_error.lock().unwrap().clone()),
             cameras: source::list_cameras(&cfg.output.device),
             output: cfg.output,
         }
@@ -399,7 +421,7 @@ impl Engine {
                 *self.0.source_state.lock().unwrap() = "playing".into();
             }),
             Request::Speed { rate } => self.with_source(|s| s.set_rate(rate)),
-            Request::Record { secs, then_loop } => self.record(secs, then_loop),
+            Request::Record { secs, then_loop, pingpong } => self.record(secs, then_loop, pingpong),
             Request::Shutdown => {
                 exit = true;
                 Ok(())
